@@ -229,6 +229,34 @@ async fn test_archive_old_files_on_startup() {
     }
 }
 
+/// ID SRS: SRS-TEST-FILEOUT-035
+/// Title: Test startup archives orphaned _ongoing files
+///
+/// Description: VRConnect shall archive an `_ongoing.json` left in a past-day
+/// folder (crash or exe swap) at startup, and remove the folder.
+///
+/// Version: V1.0
+#[tokio::test]
+async fn test_startup_archives_orphaned_ongoing() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path().to_str().unwrap().to_string();
+
+    let yesterday = Local::now().date_naive() - chrono::Duration::days(1);
+    let day = yesterday.format("%Y%m%d").to_string();
+    let old_dir = temp_dir.path().join("data").join(&day);
+    fs::create_dir_all(&old_dir).unwrap();
+    File::create(old_dir.join(format!("vrconnect_{}_093915_ongoing.json", day)))
+        .unwrap()
+        .write_all(b"{}\n")
+        .unwrap();
+
+    let _file_output = FileOutput::new(base_path, 500, 5, 100).await.unwrap();
+
+    assert!(!old_dir.exists(), "orphaned _ongoing file left unarchived");
+    let archive_dir = temp_dir.path().join("archive").join(&day);
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
+}
+
 /// ID SRS: SRS-TEST-FILEOUT-007
 /// Title: Test JSON Lines format
 ///
@@ -912,10 +940,20 @@ async fn test_date_change_during_output() {
     let result = file_output.output(&data).await;
     assert!(result.is_ok());
 
-    // Verify archive directory was created for yesterday
-    let _archive_dir = temp_dir.path().join("archive").join(&yesterday_str);
-    // May or may not exist depending on if archiving completed
-    // The important thing is no panic occurred
+    // Archive runs in the background; yesterday's folder, including the file that was
+    // still `_ongoing` at midnight, must end up fully archived and removed.
+    let archive_dir = temp_dir.path().join("archive").join(&yesterday_str);
+    for _ in 0..100 {
+        if !daily_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !daily_dir.exists(),
+        "yesterday's folder not archived (ongoing file left behind?)"
+    );
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-026

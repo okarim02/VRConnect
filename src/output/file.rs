@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// ID SRS: SRS-MOD-FILEOUTPUT-001
 /// Title: FileOutput
@@ -18,12 +18,15 @@ use tokio::sync::RwLock;
 /// with automatic rotation (500MB), archiving (5GB threshold), and disk monitoring.
 ///
 /// Version: V1.0
+#[derive(Clone)]
 pub struct FileOutput {
     base_path: PathBuf,
     max_size_bytes: u64,
     archive_threshold_bytes: u64,
     critical_disk_percent: u8,
     current_file: Arc<RwLock<Option<ActiveFile>>>,
+    /// Serializes background archives so two never zip the same files.
+    archive_lock: Arc<Mutex<()>>,
 }
 
 /// Active file information
@@ -77,6 +80,7 @@ impl FileOutput {
             archive_threshold_bytes: archive_threshold_gb * 1024 * 1024 * 1024,
             critical_disk_percent,
             current_file: Arc::new(RwLock::new(None)),
+            archive_lock: Arc::new(Mutex::new(())),
         };
 
         // Archive old files on startup
@@ -117,6 +121,7 @@ impl FileOutput {
                     if let Ok(dir_date) = NaiveDate::parse_from_str(dir_name, "%Y%m%d") {
                         if dir_date < today {
                             log::info!("Found old directory: {} - archiving", dir_name);
+                            Self::finalize_orphaned_files(&path)?;
                             self.archive_daily_folder(&path, dir_date).await?;
                         }
                     }
@@ -125,6 +130,45 @@ impl FileOutput {
         }
 
         log::info!("✓ Old files archived at startup");
+        Ok(())
+    }
+
+    /// ID SRS: SRS-FN-FILEOUTPUT-017
+    /// Title: finalize_orphaned_files
+    ///
+    /// Description: VRConnect shall rename `_ongoing.json` files left in a past-day
+    /// folder by a crash or an exe swap to their completed name (end time = file
+    /// modification time), so that archiving includes them. Only called at startup,
+    /// on past days: no file there is open for writing.
+    ///
+    /// Version: V1.0
+    ///
+    /// # Arguments
+    /// * `dir` - Past-day directory
+    ///
+    /// # Returns
+    /// Result indicating success or error
+    fn finalize_orphaned_files(dir: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir).map_err(VitalError::Io)? {
+            let path = entry.map_err(VitalError::Io)?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix("_ongoing.json") else {
+                continue;
+            };
+            let modified = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map_err(VitalError::Io)?;
+            let end = DateTime::<Local>::from(modified).format("%H%M%S");
+            let new_path = path.with_file_name(format!("{}_{}.json", stem, end));
+            fs::rename(&path, &new_path).map_err(VitalError::Io)?;
+            log::warn!(
+                "Orphaned file finalized for archiving: {} → {}",
+                name,
+                new_path.file_name().unwrap().to_string_lossy()
+            );
+        }
         Ok(())
     }
 
@@ -177,35 +221,31 @@ impl FileOutput {
         };
 
         if need_rotation {
-            // Archive old day if date changed
-            if let Some(ref active) = *file_lock {
-                let now = Local::now();
-                if active.current_date != now.date_naive() {
-                    let old_date = active.current_date;
-                    drop(file_lock); // Release lock for archiving
-                    self.archive_previous_day(old_date).await?;
-                    file_lock = self.current_file.write().await;
-                }
-            }
+            let old_date = file_lock
+                .as_ref()
+                .map(|a| a.current_date)
+                .filter(|d| *d != Local::now().date_naive());
 
-            // Close current file and create new one. `rotate_file` only swaps
-            // `*file_lock`'s contents — it does NOT archive; see the comment below on
-            // why that check is deliberately made outside the lock.
+            // Rotate first: yesterday's `_ongoing.json` must get its final name, or
+            // `get_completed_files()` skips it and the day's last file is never archived.
             let archive_check_dir = self.rotate_file(&mut file_lock).await?;
 
-            // The date-change branch above already drops the lock before archiving
-            // (`archive_previous_day`). This threshold-triggered check must do the
-            // same: it can run for tens of seconds (the zip in `create_zip_archive`),
-            // and every other call to `output()` blocks on `self.current_file.write()`
-            // for as long as this guard is held — holding it here would stall every
-            // incoming sample, not just BLE emission, for the archive's full duration.
-            // Safe to check after the new file already exists in `daily_dir`: its name
-            // ends in `_ongoing.json`, which `get_completed_files()` always excludes.
-            if let Some(daily_dir) = archive_check_dir {
-                drop(file_lock);
-                self.check_and_archive_if_needed(&daily_dir).await?;
-                file_lock = self.current_file.write().await;
-            }
+            // Archive in the background. The pipeline (console → BLE → file) runs
+            // in one task, so awaiting a zip here stalls BLE for its duration
+            // (132 s at midnight on a 4-day soak, 2026-11-30).
+            let bg = self.clone();
+            tokio::spawn(async move {
+                let _guard = bg.archive_lock.lock().await;
+                let result = match (old_date, archive_check_dir) {
+                    // Day changed: archiving the whole folder covers the size check.
+                    (Some(date), _) => bg.archive_previous_day(date).await,
+                    (None, Some(dir)) => bg.check_and_archive_if_needed(&dir).await,
+                    (None, None) => Ok(()),
+                };
+                if let Err(e) = result {
+                    log::error!("Background archive failed: {}", e);
+                }
+            });
         }
 
         // Write to current file
@@ -226,12 +266,8 @@ impl FileOutput {
     /// Description: VRConnect shall rotate current file by closing it,
     /// renaming with end timestamp, and creating new file with start timestamp.
     ///
-    /// Deliberately does NOT call `check_and_archive_if_needed()` itself: that would
-    /// hold the caller's `current_file` write lock for the full duration of a
-    /// same-day, size-triggered archive (the zip can take tens of seconds). The date-changed rotation path in `output()` already drops
-    /// the lock before archiving; this function instead returns the directory that
-    /// needs checking, if any, so the caller can do the same for the size-triggered
-    /// path.
+    /// Does not archive itself: it returns the directory to check, and `output()`
+    /// archives it in a background task.
     ///
     /// Version: V1.0
     ///
@@ -239,8 +275,8 @@ impl FileOutput {
     /// * `file_lock` - Mutable reference to current file lock
     ///
     /// # Returns
-    /// The directory to pass to `check_and_archive_if_needed()` once the lock has
-    /// been dropped, or `None` if there was no prior file to close (nothing to check).
+    /// The directory to archive-check in the background, or `None` if there was no
+    /// prior file to close (nothing to check).
     async fn rotate_file(&self, file_lock: &mut Option<ActiveFile>) -> Result<Option<PathBuf>> {
         let now = Local::now();
         let mut archive_check_dir = None;
@@ -590,12 +626,8 @@ impl FileOutput {
     /// with compression, running the blocking read + deflate work on the
     /// blocking-thread-pool rather than on the caller's tokio task.
     ///
-    /// The whole output pipeline is driven by a single task (`processing_task` in
-    /// `core/processor.rs`) which awaits console → BLE → file in sequence for every
-    /// sample, so a synchronous zip here halts BLE emission for its full duration.
-    /// The stall grows with the number of files to compress (tens of seconds of zero
-    /// `Data_OUT` at midnight in long runs). Same remedy as `notify()` in
-    /// `ble_gatt.rs`.
+    /// `spawn_blocking` keeps the runtime free, but the awaiting caller still waits
+    /// for the whole zip: `output()` therefore runs archives in a detached task.
     ///
     /// Version: V1.0
     ///
