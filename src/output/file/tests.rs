@@ -4,6 +4,7 @@
 use super::*;
 use crate::domain::{ProcessedData, ProcessedRoom, ProcessedTrack, TrackType};
 use chrono::Utc;
+use serial_test::serial;
 use tempfile::TempDir;
 
 /// ID SRS: SRS-TEST-FILEOUT-001
@@ -1290,4 +1291,128 @@ async fn test_disk_usage_windows_fallback() {
 
     // On Windows, GetDiskFreeSpaceExW returns real disk usage (0-100)
     assert!(usage <= 100);
+}
+
+/// ID SRS: SRS-TEST-FILEOUT-040
+/// Title: Test today() without FILE_DAY_LENGTH_SEC
+///
+/// Description: With the setting off, VRConnect shall use the local wall-clock date.
+///
+/// Version: V1.0
+#[tokio::test]
+#[serial]
+async fn test_today_is_local_date_when_setting_off() {
+    std::env::remove_var("FILE_DAY_LENGTH_SEC");
+    std::env::set_var("APP_ENV", "test");
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path().to_str().unwrap().to_string();
+
+    let file_output = FileOutput::new(base_path, 500, 5, 100).await.unwrap();
+    std::env::remove_var("APP_ENV");
+
+    assert!(file_output.day_clock.is_none());
+    assert_eq!(file_output.today(), Local::now().date_naive());
+}
+
+/// ID SRS: SRS-TEST-FILEOUT-041
+/// Title: Test virtual day rollover rotates and archives
+///
+/// Description: With a virtual day clock, output() after one elapsed virtual day
+/// shall rotate into the next day's folder and fully archive the previous one.
+/// Elapsed time is injected (clock start moved back), not slept.
+///
+/// Version: V1.0
+#[tokio::test]
+async fn test_virtual_day_rollover_rotates_and_archives() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path().to_str().unwrap().to_string();
+    let mut file_output = FileOutput::new(base_path, 500, 5, 100).await.unwrap();
+
+    let day_len = Duration::from_secs(10);
+    let day0 = Local::now().date_naive();
+    let day1 = day0 + chrono::Duration::days(1);
+    file_output.day_clock = Some(DayClock {
+        start: Instant::now(),
+        start_date: day0,
+        day_len,
+    });
+
+    let data = payload_data(10);
+    file_output.output(&data).await.unwrap();
+    let day0_str = day0.format("%Y%m%d").to_string();
+    let day0_dir = temp_dir.path().join("data").join(&day0_str);
+    assert!(day0_dir.exists(), "virtual day 0 folder not created");
+
+    // One virtual day has elapsed.
+    file_output.day_clock = Some(DayClock {
+        start: Instant::now().checked_sub(day_len).unwrap(),
+        start_date: day0,
+        day_len,
+    });
+    assert_eq!(file_output.today(), day1);
+    file_output.output(&data).await.unwrap();
+
+    let day1_dir = temp_dir
+        .path()
+        .join("data")
+        .join(day1.format("%Y%m%d").to_string());
+    let day1_ongoing = fs::read_dir(&day1_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with("_ongoing.json"))
+        .count();
+    assert_eq!(day1_ongoing, 1, "no new file in virtual day 1 folder");
+    assert_eq!(
+        file_output
+            .current_file
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .current_date,
+        day1
+    );
+
+    // Archive runs in the background: day 0, including its last file, must end up
+    // fully archived and removed.
+    for _ in 0..100 {
+        if !day0_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!day0_dir.exists(), "virtual day 0 folder not archived");
+    let archive_dir = temp_dir.path().join("archive").join(&day0_str);
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
+}
+
+/// ID SRS: SRS-TEST-FILEOUT-042
+/// Title: Test FILE_DAY_LENGTH_SEC gating
+///
+/// Description: VRConnect shall ignore FILE_DAY_LENGTH_SEC when APP_ENV is unset or
+/// production, or when the value is < 60, and enable it for an allow-listed APP_ENV.
+///
+/// Version: V1.0
+#[test]
+#[serial]
+fn test_day_length_gated_by_app_env() {
+    std::env::set_var("FILE_DAY_LENGTH_SEC", "60");
+
+    std::env::remove_var("APP_ENV");
+    assert!(FileOutput::day_clock_from_env().is_none(), "APP_ENV unset");
+    std::env::set_var("APP_ENV", "production");
+    assert!(
+        FileOutput::day_clock_from_env().is_none(),
+        "APP_ENV=production"
+    );
+
+    std::env::set_var("APP_ENV", "test");
+    let clock = FileOutput::day_clock_from_env().expect("allow-listed APP_ENV");
+    assert_eq!(clock.day_len, Duration::from_secs(60));
+
+    std::env::set_var("FILE_DAY_LENGTH_SEC", "59");
+    assert!(FileOutput::day_clock_from_env().is_none(), "value < 60");
+
+    std::env::remove_var("APP_ENV");
+    std::env::remove_var("FILE_DAY_LENGTH_SEC");
 }
