@@ -134,7 +134,7 @@ impl ConsoleOutput {
         )?;
 
         // Display first 5 tracks
-        for track in data.all_tracks.iter() {
+        for track in data.all_tracks.iter().take(5) {
             self.print_track_compact(out, track)?;
         }
 
@@ -630,8 +630,14 @@ mod tests {
 
         let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
 
-        // Should not panic and show "... and 5 more tracks"
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        for i in 0..5 {
+            assert!(out.contains(&format!("TRACK_{}", i)), "track {} missing", i);
+        }
+        for i in 5..10 {
+            assert!(!out.contains(&format!("TRACK_{}", i)), "track {} shown", i);
+        }
+        assert!(out.contains("... and 5 more tracks"));
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-015
