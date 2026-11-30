@@ -508,12 +508,19 @@ mod tests {
     /// Version: V1.0
     #[test]
     fn test_logger_init_invalid_dir() {
-        let config = create_test_config("/dev/null/impossible/path".to_string());
+        // A directory under a regular file can't be created on any OS. Directory
+        // creation runs before the global logger is set, so this fails
+        // deterministically even if another test already initialized it.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bad_dir = file.path().join("logs");
+        let config = create_test_config(bad_dir.to_str().unwrap().to_string());
 
-        let result = Logger::init(&config);
-        // Should fail because directory cannot be created
-        // OR succeed if logger was already initialized
-        assert!(result.is_ok() || result.is_err());
+        let err = Logger::init(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to create log directory"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     /// ID SRS: SRS-TEST-LOG-010

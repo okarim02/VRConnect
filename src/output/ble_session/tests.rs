@@ -706,9 +706,9 @@ fn test_subscribe_with_stream_id_lower_than_next_does_not_advance() {
 
     // Now subscribe HR with a preferred_stream_id lower than next_stream_id
     let sid = session.subscribe_with_stream_id(SignalId::HR.as_u16(), 2);
-    // preferred_id=2 already exists so returns its own stream (idempotent)
-    // but 2 < 5 so next_stream_id must NOT be advanced
-    let _ = sid; // stream_id allocation might reuse 2 if it was the HR stream
+    // HR is fresh: the caller-pinned id is honoured as-is, and since
+    // 2 < 5 next_stream_id must NOT be advanced
+    assert_eq!(sid, 2, "pinned stream_id must be returned");
     assert_eq!(
         session.next_stream_id, 5,
         "next_stream_id must stay at 5 when preferred_id < current next"
