@@ -257,6 +257,31 @@ async fn test_startup_archives_orphaned_ongoing() {
     assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
 }
 
+/// ID SRS: SRS-TEST-FILEOUT-036
+/// Title: Test startup finalizes today's orphaned _ongoing file
+///
+/// Description: VRConnect shall rename an `_ongoing.json` left in today's folder
+/// by a same-day restart, so the midnight archive includes it.
+///
+/// Version: V1.0
+#[tokio::test]
+async fn test_startup_finalizes_today_orphan() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path().to_str().unwrap().to_string();
+
+    let day = Local::now().date_naive().format("%Y%m%d").to_string();
+    let today_dir = temp_dir.path().join("data").join(&day);
+    fs::create_dir_all(&today_dir).unwrap();
+    let orphan = today_dir.join(format!("vrconnect_{}_051746_ongoing.json", day));
+    File::create(&orphan).unwrap();
+
+    let file_output = FileOutput::new(base_path, 500, 5, 100).await.unwrap();
+
+    assert!(!orphan.exists());
+    let completed = file_output.get_completed_files(&today_dir).unwrap();
+    assert_eq!(completed.len(), 1);
+}
+
 /// ID SRS: SRS-TEST-FILEOUT-007
 /// Title: Test JSON Lines format
 ///

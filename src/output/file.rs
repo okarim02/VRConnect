@@ -123,6 +123,10 @@ impl FileOutput {
                             log::info!("Found old directory: {} - archiving", dir_name);
                             Self::finalize_orphaned_files(&path)?;
                             self.archive_daily_folder(&path, dir_date).await?;
+                        } else if dir_date == today {
+                            // Left by a same-day restart: the midnight archive only
+                            // renames the file that is open, so finalize it now.
+                            Self::finalize_orphaned_files(&path)?;
                         }
                     }
                 }
@@ -136,10 +140,10 @@ impl FileOutput {
     /// ID SRS: SRS-FN-FILEOUTPUT-017
     /// Title: finalize_orphaned_files
     ///
-    /// Description: VRConnect shall rename `_ongoing.json` files left in a past-day
-    /// folder by a crash or an exe swap to their completed name (end time = file
-    /// modification time), so that archiving includes them. Only called at startup,
-    /// on past days: no file there is open for writing.
+    /// Description: VRConnect shall rename `_ongoing.json` files left by a crash or
+    /// an exe swap to their completed name (end time = file modification time), so
+    /// that archiving includes them. Only called at startup, before the first file
+    /// is opened: no file is open for writing.
     ///
     /// Version: V1.0
     ///
