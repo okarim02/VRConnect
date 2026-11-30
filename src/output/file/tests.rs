@@ -912,10 +912,20 @@ async fn test_date_change_during_output() {
     let result = file_output.output(&data).await;
     assert!(result.is_ok());
 
-    // Verify archive directory was created for yesterday
-    let _archive_dir = temp_dir.path().join("archive").join(&yesterday_str);
-    // May or may not exist depending on if archiving completed
-    // The important thing is no panic occurred
+    // Archive runs in the background; yesterday's folder, including the file that was
+    // still `_ongoing` at midnight, must end up fully archived and removed.
+    let archive_dir = temp_dir.path().join("archive").join(&yesterday_str);
+    for _ in 0..100 {
+        if !daily_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !daily_dir.exists(),
+        "yesterday's folder not archived (ongoing file left behind?)"
+    );
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-026
