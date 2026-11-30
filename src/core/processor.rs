@@ -572,6 +572,20 @@ mod tests {
             &processor.debug_file,
         )
         .await;
+
+        // BLE saw the sample (flow timestamp updated)
+        let ble = ble.expect("BLE output enabled");
+        assert!(ble
+            .health_state()
+            .read()
+            .await
+            .last_processed_data
+            .is_some());
+
+        // Debug dump written
+        drop(processor);
+        let debug = std::fs::read_to_string(&debug_path).unwrap();
+        assert!(debug.contains("Device ID: VR-TEST"));
     }
 
     /// ID SRS: SRS-TEST-PROC-014
@@ -911,6 +925,29 @@ mod tests {
             &processor.debug_file,
         )
         .await;
+
+        // BLE saw the sample (flow timestamp updated)
+        let ble = ble.expect("BLE output enabled");
+        assert!(ble
+            .health_state()
+            .read()
+            .await
+            .last_processed_data
+            .is_some());
+
+        // Debug dump written
+        drop(processor);
+        let debug = std::fs::read_to_string(&debug_path).unwrap();
+        assert!(debug.contains("Device ID: VR-TEST"));
+
+        // File output: one JSON line for this device in today's data folder
+        let day = chrono::Local::now().format("%Y%m%d").to_string();
+        let files: Vec<String> = std::fs::read_dir(temp_dir.path().join("data").join(day))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].contains("\"device_id\":\"VR-TEST\""));
     }
 
     /// ID SRS: SRS-TEST-PROC-022

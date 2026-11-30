@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
 /// ID SRS: SRS-MOD-FILEOUTPUT-001
@@ -27,6 +28,16 @@ pub struct FileOutput {
     current_file: Arc<RwLock<Option<ActiveFile>>>,
     /// Serializes background archives so two never zip the same files.
     archive_lock: Arc<Mutex<()>>,
+    /// Test-only virtual day clock (`FILE_DAY_LENGTH_SEC`); `None` in production.
+    day_clock: Option<DayClock>,
+}
+
+/// Virtual day clock for soak tests: virtual day N starts `N * day_len` after `start`.
+#[derive(Clone, Copy)]
+struct DayClock {
+    start: Instant,
+    start_date: NaiveDate,
+    day_len: Duration,
 }
 
 /// Active file information
@@ -81,12 +92,71 @@ impl FileOutput {
             critical_disk_percent,
             current_file: Arc::new(RwLock::new(None)),
             archive_lock: Arc::new(Mutex::new(())),
+            day_clock: Self::day_clock_from_env(),
         };
 
         // Archive old files on startup
         file_output.archive_old_files_on_startup().await?;
 
         Ok(file_output)
+    }
+
+    /// ID SRS: SRS-FN-FILEOUTPUT-018
+    /// Title: day_clock_from_env
+    ///
+    /// Description: VRConnect shall enable the test-only virtual day clock only when
+    /// `FILE_DAY_LENGTH_SEC` is >= 60 AND `APP_ENV` is an explicit non-production value
+    /// (same allow-list as `utils::chaos`: unset, empty, production or unknown disables
+    /// it), and shall log a WARN when it is active.
+    ///
+    /// Version: V1.0
+    ///
+    /// # Returns
+    /// The clock, or `None` (real wall-clock days)
+    fn day_clock_from_env() -> Option<DayClock> {
+        // Read-only copy of the chaos.rs allow-list (its check is private): keep in sync,
+        // never turn it into a deny-list.
+        let app_env = std::env::var("APP_ENV").unwrap_or_default().to_lowercase();
+        if !matches!(
+            app_env.as_str(),
+            "development" | "dev" | "staging" | "test" | "local"
+        ) {
+            return None;
+        }
+        let secs: u64 = std::env::var("FILE_DAY_LENGTH_SEC").ok()?.parse().ok()?;
+        if secs < 60 {
+            return None;
+        }
+        log::warn!(
+            "[TEST] FILE_DAY_LENGTH_SEC={} active — virtual day rollover",
+            secs
+        );
+        Some(DayClock {
+            start: Instant::now(),
+            start_date: Local::now().date_naive(),
+            day_len: Duration::from_secs(secs),
+        })
+    }
+
+    /// ID SRS: SRS-FN-FILEOUTPUT-019
+    /// Title: today
+    ///
+    /// Description: VRConnect shall compute the recording date in one place: the
+    /// local date, or under `FILE_DAY_LENGTH_SEC` the start date plus one day per
+    /// elapsed virtual day length.
+    ///
+    /// Version: V1.0
+    ///
+    /// # Returns
+    /// Date used for daily folders, rotation and archiving
+    fn today(&self) -> NaiveDate {
+        match self.day_clock {
+            None => Local::now().date_naive(),
+            Some(c) => {
+                let days = c.start.elapsed().as_secs() / c.day_len.as_secs();
+                c.start_date + chrono::Duration::days(days as i64)
+            }
+        }
     }
 
     /// ID SRS: SRS-FN-FILEOUTPUT-002
@@ -101,7 +171,7 @@ impl FileOutput {
     /// Result indicating success or error
     async fn archive_old_files_on_startup(&self) -> Result<()> {
         let data_dir = self.base_path.join("data");
-        let today = Local::now().date_naive();
+        let today = self.today();
 
         log::info!("Checking for old files to archive at startup...");
 
@@ -214,9 +284,9 @@ impl FileOutput {
         let mut file_lock = self.current_file.write().await;
 
         // Check if we need to rotate (date change or size limit)
+        let today = self.today();
         let need_rotation = if let Some(ref active) = *file_lock {
-            let now = Local::now();
-            let date_changed = active.current_date != now.date_naive();
+            let date_changed = active.current_date != today;
             let size_exceeded = active.current_size + line_size > self.max_size_bytes;
 
             date_changed || size_exceeded
@@ -228,11 +298,11 @@ impl FileOutput {
             let old_date = file_lock
                 .as_ref()
                 .map(|a| a.current_date)
-                .filter(|d| *d != Local::now().date_naive());
+                .filter(|d| *d != today);
 
             // Rotate first: yesterday's `_ongoing.json` must get its final name, or
             // `get_completed_files()` skips it and the day's last file is never archived.
-            let archive_check_dir = self.rotate_file(&mut file_lock).await?;
+            let archive_check_dir = self.rotate_file(&mut file_lock, today).await?;
 
             // Archive in the background. The pipeline (console → BLE → file) runs
             // in one task, so awaiting a zip here stalls BLE for its duration
@@ -277,11 +347,16 @@ impl FileOutput {
     ///
     /// # Arguments
     /// * `file_lock` - Mutable reference to current file lock
+    /// * `today` - Date of the new file (`today()`, virtual under `FILE_DAY_LENGTH_SEC`)
     ///
     /// # Returns
     /// The directory to archive-check in the background, or `None` if there was no
     /// prior file to close (nothing to check).
-    async fn rotate_file(&self, file_lock: &mut Option<ActiveFile>) -> Result<Option<PathBuf>> {
+    async fn rotate_file(
+        &self,
+        file_lock: &mut Option<ActiveFile>,
+        today: NaiveDate,
+    ) -> Result<Option<PathBuf>> {
         let now = Local::now();
         let mut archive_check_dir = None;
 
@@ -291,8 +366,9 @@ impl FileOutput {
 
             let end_time = now;
             let new_name = format!(
-                "vrconnect_{}_{}.json",
-                active.start_time.format("%Y%m%d_%H%M%S"),
+                "vrconnect_{}_{}_{}.json",
+                active.current_date.format("%Y%m%d"),
+                active.start_time.format("%H%M%S"),
                 end_time.format("%H%M%S")
             );
 
@@ -309,7 +385,7 @@ impl FileOutput {
         }
 
         // Create new file
-        let date_str = now.format("%Y%m%d").to_string();
+        let date_str = today.format("%Y%m%d").to_string();
         let time_str = now.format("%H%M%S").to_string();
         let daily_dir = self.base_path.join("data").join(&date_str);
 
@@ -334,7 +410,7 @@ impl FileOutput {
             handle: file,
             start_time: now,
             current_size: 0,
-            current_date: now.date_naive(),
+            current_date: today,
         });
 
         Ok(archive_check_dir)

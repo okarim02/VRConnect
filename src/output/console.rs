@@ -281,9 +281,25 @@ mod tests {
     /// Version: V1.0
     #[test]
     fn test_console_output_new() {
-        // Just verify these can be created without panicking
-        let _console = ConsoleOutput::new(false, false);
-        let _console_verbose = ConsoleOutput::new(true, true);
+        assert!(!ConsoleOutput::new(false, false).verbose);
+        assert!(ConsoleOutput::new(true, true).verbose);
+    }
+
+    /// ID SRS: SRS-TEST-CONSOLE-017
+    /// Title: Test helper — render one update
+    ///
+    /// Description: Formats `data` as output() would for this console's mode
+    /// and returns the text.
+    ///
+    /// Version: V1.0
+    fn render(console: &ConsoleOutput, data: &ProcessedData) -> String {
+        let mut out = String::new();
+        if console.verbose {
+            console.output_verbose(&mut out, data).unwrap();
+        } else {
+            console.output_compact(&mut out, data).unwrap();
+        }
+        out
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-002
@@ -320,8 +336,13 @@ mod tests {
 
         let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
 
-        // Should not panic
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        assert!(out.contains("Vital Update - 1 tracks"));
+        assert!(out.contains("  HR: 75.000 bpm (BED_01)"));
+        assert!(
+            !out.contains("Device:"),
+            "compact mode printed verbose details"
+        );
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-003
@@ -358,8 +379,12 @@ mod tests {
 
         let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
 
-        // Should not panic
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        assert!(out.contains("Device: VR-TEST"));
+        assert!(out.contains("Track: HR"));
+        assert!(out.contains("Type: Number"));
+        assert!(out.contains("Value: 75.000"));
+        assert!(out.contains("Unit: bpm"));
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-004
@@ -439,8 +464,10 @@ mod tests {
 
         let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
 
-        // Should not panic
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        assert!(out.contains("Stats: min=1.000, max=5.000, avg=3.000, count=5"));
+        assert!(out.contains("Waveform Points (5 total):"));
+        assert!(out.contains("1.000, 2.000, 3.000, 4.000, 5.000\n"));
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-006
@@ -497,8 +524,16 @@ mod tests {
 
         let data = ProcessedData::new("VR-TEST".to_string(), vec![room1, room2]);
 
-        // Should not panic
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        assert!(out.contains("Rooms: 2"));
+        let bed1 = out.find("Room: BED_01 (Index: 0)").unwrap();
+        let bed2 = out.find("Room: BED_02 (Index: 1)").unwrap();
+        let hr = out.find("Track: HR").unwrap();
+        let spo2 = out.find("Track: SpO2").unwrap();
+        assert!(
+            bed1 < hr && hr < bed2 && bed2 < spo2,
+            "tracks not under their room"
+        );
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-007
@@ -512,8 +547,9 @@ mod tests {
         let console = ConsoleOutput::new(false, false);
         let data = ProcessedData::new("VR-EMPTY".to_string(), vec![]);
 
-        // Should not panic
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        assert_eq!(out.lines().count(), 1);
+        assert!(out.contains("Vital Update - 0 tracks"));
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-008
@@ -549,8 +585,11 @@ mod tests {
 
         let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
 
-        // Should not panic
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        assert!(out.contains("Track: ALARM"));
+        assert!(out.contains("Type: String"));
+        assert!(out.contains("Value: HR High"));
+        assert!(!out.contains("Waveform Points"));
     }
 
     /// ID SRS: SRS-TEST-CONSOLE-009
@@ -639,8 +678,13 @@ mod tests {
 
         let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
 
-        // This will print 10 points, then newline+indent, then 1 more point
-        tokio_test::block_on(console.output(&data));
+        let out = render(&console, &data);
+        assert!(out.contains("Waveform Points (11 total):"));
+        assert!(out.contains("      0.000, 1.000,"));
+        assert!(
+            out.contains("9.000\n      10.000\n"),
+            "no line break after 10 points"
+        );
     }
 
     /// Writer whose write() parks forever (simulates QuickEdit-frozen console).

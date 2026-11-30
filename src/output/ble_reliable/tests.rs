@@ -699,36 +699,34 @@ async fn test_subscribe_with_normalized_id_state_reflects_canonical() {
 #[tokio::test]
 async fn test_output_feeds_history_when_not_subscribed() {
     use crate::domain::ble_protocol::SignalId;
-    let state = Arc::new(RwLock::new(BleSessionState::new(1)));
+    let ble = make_reliable_output(0, 0, "", false, "").await;
 
-    // Build a minimal ProcessedData with one HR sample, no subscription active
+    // Minimal ProcessedData with one HR sample, no subscription active
+    let mut track = create_test_track("HR", 75.0, 0i32, "BED_01");
+    track.timestamp = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
     let room = ProcessedRoom {
         room_index: 0,
         room_name: "BED_01".to_string(),
-        tracks: vec![create_test_track("HR", 75.0, 0i32, "BED_01")],
+        tracks: vec![track],
     };
     let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
 
-    // Drive signal_to_history via record_history directly (mirrors output() behaviour)
-    {
-        let mut st = state.write().await;
-        st.record_history(SignalId::HR.as_u16(), 75.0, 1_700_000_000_000u64);
-    }
+    ble.output(&data).await.unwrap();
 
     // History must contain the sample even though no stream is subscribed
-    {
-        let st = state.read().await;
-        assert!(
-            !st.is_subscribed(SignalId::HR.as_u16()),
-            "pre-condition: not subscribed"
-        );
-        let hist = st.history.get(&SignalId::HR.as_u16()).unwrap();
-        assert_eq!(hist.len(), 1);
-        assert_eq!(hist[0], (1_700_000_000_000u64, 75.0f32));
-    }
-
-    // Suppress unused-variable warning for `data`
-    let _ = data;
+    let st = ble.state.read().await;
+    assert!(
+        !st.is_subscribed(SignalId::HR.as_u16()),
+        "pre-condition: not subscribed"
+    );
+    let hist = st.history.get(&SignalId::HR.as_u16()).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0], (1_700_000_000_000u64, 75.0f32));
+    assert_eq!(
+        st.total_pending(),
+        0,
+        "no frame queued without subscription"
+    );
 }
 
 /// ID SRS: SRS-TEST-BLERELIABLE-027

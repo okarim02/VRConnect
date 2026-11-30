@@ -4,6 +4,7 @@
 use super::*;
 use crate::domain::{ProcessedData, ProcessedRoom, ProcessedTrack, TrackType};
 use chrono::Utc;
+use serial_test::serial;
 use tempfile::TempDir;
 
 /// ID SRS: SRS-TEST-FILEOUT-001
@@ -38,55 +39,82 @@ async fn test_file_rotation_size_limit() {
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path().to_str().unwrap().to_string();
 
-    // Very small size for testing (1 KB)
+    // Smallest limit the API allows: 1 MB
     let file_output = FileOutput::new(base_path.clone(), 1, 5, 100).await.unwrap();
 
-    // Create large data to exceed 1 KB
-    let mut tracks = Vec::new();
-    for i in 0..50 {
-        tracks.push(ProcessedTrack {
-            name: format!("TRACK_{}", i),
-            display_value: "X".repeat(100),
-            raw_value: Some(i as f64),
+    // Each line is ~600 KB, so the second write exceeds 1 MB and must rotate
+    let data = payload_data(300_000);
+    file_output.output(&data).await.unwrap();
+    assert!(file_output
+        .get_completed_files(&today_dir(&temp_dir))
+        .unwrap()
+        .is_empty());
+    file_output.output(&data).await.unwrap();
+
+    let completed = file_output
+        .get_completed_files(&today_dir(&temp_dir))
+        .unwrap();
+    assert_eq!(completed.len(), 1, "size limit exceeded but no rotation");
+    assert_eq!(
+        ongoing_files(&temp_dir).len(),
+        1,
+        "no new file after rotation"
+    );
+}
+
+/// ID SRS: SRS-TEST-FILEOUT-037
+/// Title: Test helper — one-track ProcessedData with a sized payload
+///
+/// Description: Builds ProcessedData whose JSON line is about `2 * payload` bytes
+/// (the track is serialized in both `rooms` and `all_tracks`).
+///
+/// Version: V1.0
+fn payload_data(payload: usize) -> ProcessedData {
+    let room = ProcessedRoom {
+        room_index: 0,
+        room_name: "BED_01".to_string(),
+        tracks: vec![ProcessedTrack {
+            name: "DATA".to_string(),
+            display_value: "X".repeat(payload),
+            raw_value: Some(1.0),
             unit: "unit".to_string(),
             timestamp: Utc::now(),
             room_index: 0,
             room_name: "BED_01".to_string(),
-            track_index: i,
+            track_index: 0,
             record_index: 0,
             track_type: TrackType::String,
             waveform_stats: None,
             waveform_points: None,
-        });
-    }
-
-    let room = ProcessedRoom {
-        room_index: 0,
-        room_name: "BED_01".to_string(),
-        tracks,
+        }],
     };
+    ProcessedData::new("VR-TEST".to_string(), vec![room])
+}
 
-    let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
-
-    // Write multiple times to trigger rotation
-    for _ in 0..3 {
-        let result = file_output.output(&data).await;
-        assert!(result.is_ok());
-    }
-
-    // Check that multiple files were created
+/// ID SRS: SRS-TEST-FILEOUT-038
+/// Title: Test helper — today's data directory
+///
+/// Description: Returns `<base>/data/<YYYYMMDD>` for the local date.
+///
+/// Version: V1.0
+fn today_dir(temp_dir: &TempDir) -> PathBuf {
     let date_str = Local::now().format("%Y%m%d").to_string();
-    let daily_dir = temp_dir.path().join("data").join(&date_str);
+    temp_dir.path().join("data").join(date_str)
+}
 
-    if daily_dir.exists() {
-        let entries: Vec<_> = fs::read_dir(&daily_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-
-        // Should have created at least one file
-        assert!(!entries.is_empty());
-    }
+/// ID SRS: SRS-TEST-FILEOUT-039
+/// Title: Test helper — `_ongoing.json` files in today's directory
+///
+/// Description: Lists the files still being written in today's data directory.
+///
+/// Version: V1.0
+fn ongoing_files(temp_dir: &TempDir) -> Vec<PathBuf> {
+    fs::read_dir(today_dir(temp_dir))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with("_ongoing.json"))
+        .collect()
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-003
@@ -220,13 +248,8 @@ async fn test_archive_old_files_on_startup() {
         .join("archive")
         .join(yesterday.format("%Y%m%d").to_string());
 
-    if archive_dir.exists() {
-        let entries: Vec<_> = fs::read_dir(&archive_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert!(!entries.is_empty());
-    }
+    assert!(!old_dir.exists(), "old directory not archived at startup");
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-035
@@ -321,26 +344,18 @@ async fn test_json_lines_format() {
     // Write data
     file_output.output(&data).await.unwrap();
 
-    // Read back and verify format
-    let date_str = Local::now().format("%Y%m%d").to_string();
-    let daily_dir = temp_dir.path().join("data").join(&date_str);
+    file_output.output(&data).await.unwrap();
 
-    if daily_dir.exists() {
-        let entries: Vec<_> = fs::read_dir(&daily_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-
-        if !entries.is_empty() {
-            let content = fs::read_to_string(entries[0].path()).unwrap();
-            let lines: Vec<&str> = content.lines().collect();
-
-            // Each line should be valid JSON
-            for line in lines {
-                let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
-                assert!(parsed.is_object());
-            }
-        }
+    // One file, one JSON object per line, newline-terminated
+    let files = ongoing_files(&temp_dir);
+    assert_eq!(files.len(), 1);
+    let content = fs::read_to_string(&files[0]).unwrap();
+    assert!(content.ends_with('\n'));
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(parsed["device_id"], "VR-TEST");
     }
 }
 
@@ -421,9 +436,14 @@ async fn test_archive_previous_day_not_exists() {
 
     let yesterday = Local::now().date_naive() - chrono::Duration::days(1);
 
-    // Should not error if directory doesn't exist
+    // Should not error if directory doesn't exist, nor create an archive
     let result = file_output.archive_previous_day(yesterday).await;
     assert!(result.is_ok());
+    let archive_dir = temp_dir
+        .path()
+        .join("archive")
+        .join(yesterday.format("%Y%m%d").to_string());
+    assert!(!archive_dir.exists());
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-011
@@ -454,6 +474,12 @@ async fn test_check_and_archive_threshold_exceeded() {
     let result = file_output.check_and_archive_if_needed(&daily_dir).await;
 
     assert!(result.is_ok());
+    assert!(file_output
+        .get_completed_files(&daily_dir)
+        .unwrap()
+        .is_empty());
+    let archive_dir = temp_dir.path().join("archive").join(&date_str);
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-012
@@ -481,6 +507,11 @@ async fn test_archive_daily_folder_empty() {
     // Empty directory - should return Ok without creating archive
     let result = file_output.archive_daily_folder(&daily_dir, date).await;
     assert!(result.is_ok());
+    let archive_dir = temp_dir
+        .path()
+        .join("archive")
+        .join(date.format("%Y%m%d").to_string());
+    assert!(!archive_dir.exists());
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-013
@@ -505,9 +536,14 @@ async fn test_archive_completed_files_empty() {
         .join(date.format("%Y%m%d").to_string());
     fs::create_dir_all(&daily_dir).unwrap();
 
-    // Should return Ok with empty directory
+    // Should return Ok with empty directory, without creating an archive
     let result = file_output.archive_completed_files(&daily_dir, date).await;
     assert!(result.is_ok());
+    let archive_dir = temp_dir
+        .path()
+        .join("archive")
+        .join(date.format("%Y%m%d").to_string());
+    assert!(!archive_dir.exists());
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-014
@@ -655,20 +691,31 @@ async fn test_create_zip_archive() {
 
     let result = file_output.create_zip_archive(&archive_path, &files).await;
     assert!(result.is_ok());
-    assert!(archive_path.exists());
+
+    // Valid ZIP holding the file, deflated, content intact
+    let mut zip = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
+    assert_eq!(zip.len(), 1);
+    let mut entry = zip.by_name("test1.json").unwrap();
+    assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut entry, &mut content).unwrap();
+    assert_eq!(content, "test content 1");
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-034
 /// Title: Test create_zip_archive keeps the runtime schedulable
 ///
-/// Description: VRConnect shall keep the async runtime schedulable while an
-/// archive is being compressed: a synchronous zip on the single
-/// `processing_task` would stop BLE emission for its full duration.
+/// Description: VRConnect shall run the zip on the blocking-thread-pool, so other
+/// tasks on the runtime keep running while an archive is compressed.
 ///
 /// On the current-thread runtime used by `#[tokio::test]`, a spawned task can
 /// only progress when the running task yields. A blocking zip never yields, so
 /// `ticks` would stay at 0; routing it through `spawn_blocking` yields at the
 /// await point and lets the co-scheduled task run.
+///
+/// Scope: proves only that `create_zip_archive` yields. The caller awaiting it
+/// still waits for the whole zip, so this does NOT cover the midnight BLE stall;
+/// that is fixed by `output()` archiving in a detached task.
 ///
 /// Version: V1.0
 #[tokio::test]
@@ -747,23 +794,30 @@ async fn test_file_rotation_with_rename() {
     };
 
     let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
+    file_output.output(&data).await.unwrap();
+    let start = ongoing_files(&temp_dir)[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .replace("_ongoing.json", "");
 
-    // Write enough data to trigger rotation
-    for _ in 0..100 {
-        let _ = file_output.output(&data).await;
-    }
+    // Second write exceeds 1 MB → rotation renames the file `<start>_<HHMMSS>.json`
+    file_output.output(&payload_data(600_000)).await.unwrap();
 
-    // Verify files were created in daily directory
-    let date_str = Local::now().format("%Y%m%d").to_string();
-    let daily_dir = temp_dir.path().join("data").join(&date_str);
-
-    if daily_dir.exists() {
-        let entries: Vec<_> = fs::read_dir(&daily_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert!(!entries.is_empty());
-    }
+    let completed = file_output
+        .get_completed_files(&today_dir(&temp_dir))
+        .unwrap();
+    assert_eq!(completed.len(), 1);
+    let name = completed[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let end = name
+        .strip_prefix(&format!("{}_", start))
+        .and_then(|s| s.strip_suffix(".json"))
+        .unwrap_or_else(|| panic!("{} not renamed from {}", name, start));
+    assert!(end.len() == 6 && end.chars().all(|c| c.is_ascii_digit()));
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-021
@@ -797,15 +851,15 @@ async fn test_full_archiving_workflow() {
     let result = file_output.archive_daily_folder(&daily_dir, date).await;
     assert!(result.is_ok());
 
-    // Verify archive was created
-    let archive_dir = temp_dir.path().join("archive").join(&date_str);
-    if archive_dir.exists() {
-        let archives: Vec<_> = fs::read_dir(&archive_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert!(!archives.is_empty());
-    }
+    // One archive named after the first start / last end time, sources removed
+    let archive = temp_dir
+        .path()
+        .join("archive")
+        .join(&date_str)
+        .join(format!("archive_{}_100000_121000.zip", date_str));
+    let zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+    assert_eq!(zip.len(), 3);
+    assert!(!daily_dir.exists());
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-022
@@ -992,58 +1046,43 @@ async fn test_rotation_closes_and_renames_file() {
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path().to_str().unwrap().to_string();
 
-    // Small size to trigger rotation quickly
-    let file_output = FileOutput::new(base_path.clone(), 1, 5, 100).await.unwrap();
+    // Archive threshold 0 GB: the post-rotation archive check always archives
+    let file_output = FileOutput::new(base_path.clone(), 1, 0, 100).await.unwrap();
 
-    let room = ProcessedRoom {
-        room_index: 0,
-        room_name: "BED_01".to_string(),
-        tracks: vec![ProcessedTrack {
-            name: "DATA".to_string(),
-            display_value: "X".repeat(500), // Large data
-            raw_value: Some(1.0),
-            unit: "unit".to_string(),
-            timestamp: Utc::now(),
-            room_index: 0,
-            room_name: "BED_01".to_string(),
-            track_index: 0,
-            record_index: 0,
-            track_type: TrackType::String,
-            waveform_stats: None,
-            waveform_points: None,
-        }],
-    };
+    // ~600 KB per line: the second write exceeds 1 MB and rotates
+    let data = payload_data(300_000);
+    file_output.output(&data).await.unwrap();
+    file_output.output(&data).await.unwrap();
 
-    let data = ProcessedData::new("VR-TEST".to_string(), vec![room]);
+    // Old file closed + renamed (completed); the new `_ongoing` holds only line 2.
+    // Checked before the background archive can remove it.
+    let completed = file_output
+        .get_completed_files(&today_dir(&temp_dir))
+        .unwrap();
+    assert_eq!(completed.len(), 1, "rotated file kept its _ongoing name");
+    let current = ongoing_files(&temp_dir);
+    assert_eq!(current.len(), 1);
+    assert_eq!(fs::read_to_string(&current[0]).unwrap().lines().count(), 1);
 
-    // Write multiple times to trigger rotation
-    for _ in 0..10 {
-        let _ = file_output.output(&data).await;
-    }
-
-    // Check that files were created and some were renamed (not _ongoing)
-    let date_str = Local::now().format("%Y%m%d").to_string();
-    let daily_dir = temp_dir.path().join("data").join(&date_str);
-
-    if daily_dir.exists() {
-        let entries: Vec<_> = fs::read_dir(&daily_dir)
+    // Archive check runs in the background: the completed file ends up zipped
+    // (removed only after the zip is written)
+    let completed = || {
+        file_output
+            .get_completed_files(&today_dir(&temp_dir))
             .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-
-        // Should have at least one file
-        assert!(!entries.is_empty());
-
-        // Check if any file was renamed (doesn't end with _ongoing.json)
-        let _has_completed = entries.iter().any(|e| {
-            let name = e.file_name();
-            let name_str = name.to_string_lossy();
-            name_str.starts_with("vrconnect_") && !name_str.ends_with("_ongoing.json")
-        });
-
-        // May or may not have completed files depending on timing
-        // The test passes if no panic occurred during rotation
+    };
+    for _ in 0..100 {
+        if completed().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert!(completed().is_empty(), "rotated file never archived");
+    let archive_dir = temp_dir
+        .path()
+        .join("archive")
+        .join(Local::now().format("%Y%m%d").to_string());
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-027
@@ -1221,9 +1260,13 @@ async fn test_consistent_date_formatting() {
     let result = file_output.archive_completed_files(&daily_dir, date).await;
     assert!(result.is_ok());
 
-    // Check archive was created with correct date format
-    let _archive_dir = temp_dir.path().join("archive").join(date_str);
-    // Directory should exist or be created
+    // Archive folder and file name both use YYYYMMDD
+    let archive = temp_dir
+        .path()
+        .join("archive")
+        .join(date_str)
+        .join("archive_20250307_080000_090000.zip");
+    assert!(archive.exists());
 }
 
 /// ID SRS: SRS-TEST-FILEOUT-033
@@ -1248,4 +1291,128 @@ async fn test_disk_usage_windows_fallback() {
 
     // On Windows, GetDiskFreeSpaceExW returns real disk usage (0-100)
     assert!(usage <= 100);
+}
+
+/// ID SRS: SRS-TEST-FILEOUT-040
+/// Title: Test today() without FILE_DAY_LENGTH_SEC
+///
+/// Description: With the setting off, VRConnect shall use the local wall-clock date.
+///
+/// Version: V1.0
+#[tokio::test]
+#[serial]
+async fn test_today_is_local_date_when_setting_off() {
+    std::env::remove_var("FILE_DAY_LENGTH_SEC");
+    std::env::set_var("APP_ENV", "test");
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path().to_str().unwrap().to_string();
+
+    let file_output = FileOutput::new(base_path, 500, 5, 100).await.unwrap();
+    std::env::remove_var("APP_ENV");
+
+    assert!(file_output.day_clock.is_none());
+    assert_eq!(file_output.today(), Local::now().date_naive());
+}
+
+/// ID SRS: SRS-TEST-FILEOUT-041
+/// Title: Test virtual day rollover rotates and archives
+///
+/// Description: With a virtual day clock, output() after one elapsed virtual day
+/// shall rotate into the next day's folder and fully archive the previous one.
+/// Elapsed time is injected (clock start moved back), not slept.
+///
+/// Version: V1.0
+#[tokio::test]
+async fn test_virtual_day_rollover_rotates_and_archives() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path().to_str().unwrap().to_string();
+    let mut file_output = FileOutput::new(base_path, 500, 5, 100).await.unwrap();
+
+    let day_len = Duration::from_secs(10);
+    let day0 = Local::now().date_naive();
+    let day1 = day0 + chrono::Duration::days(1);
+    file_output.day_clock = Some(DayClock {
+        start: Instant::now(),
+        start_date: day0,
+        day_len,
+    });
+
+    let data = payload_data(10);
+    file_output.output(&data).await.unwrap();
+    let day0_str = day0.format("%Y%m%d").to_string();
+    let day0_dir = temp_dir.path().join("data").join(&day0_str);
+    assert!(day0_dir.exists(), "virtual day 0 folder not created");
+
+    // One virtual day has elapsed.
+    file_output.day_clock = Some(DayClock {
+        start: Instant::now().checked_sub(day_len).unwrap(),
+        start_date: day0,
+        day_len,
+    });
+    assert_eq!(file_output.today(), day1);
+    file_output.output(&data).await.unwrap();
+
+    let day1_dir = temp_dir
+        .path()
+        .join("data")
+        .join(day1.format("%Y%m%d").to_string());
+    let day1_ongoing = fs::read_dir(&day1_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with("_ongoing.json"))
+        .count();
+    assert_eq!(day1_ongoing, 1, "no new file in virtual day 1 folder");
+    assert_eq!(
+        file_output
+            .current_file
+            .read()
+            .await
+            .as_ref()
+            .unwrap()
+            .current_date,
+        day1
+    );
+
+    // Archive runs in the background: day 0, including its last file, must end up
+    // fully archived and removed.
+    for _ in 0..100 {
+        if !day0_dir.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!day0_dir.exists(), "virtual day 0 folder not archived");
+    let archive_dir = temp_dir.path().join("archive").join(&day0_str);
+    assert_eq!(fs::read_dir(&archive_dir).unwrap().count(), 1);
+}
+
+/// ID SRS: SRS-TEST-FILEOUT-042
+/// Title: Test FILE_DAY_LENGTH_SEC gating
+///
+/// Description: VRConnect shall ignore FILE_DAY_LENGTH_SEC when APP_ENV is unset or
+/// production, or when the value is < 60, and enable it for an allow-listed APP_ENV.
+///
+/// Version: V1.0
+#[test]
+#[serial]
+fn test_day_length_gated_by_app_env() {
+    std::env::set_var("FILE_DAY_LENGTH_SEC", "60");
+
+    std::env::remove_var("APP_ENV");
+    assert!(FileOutput::day_clock_from_env().is_none(), "APP_ENV unset");
+    std::env::set_var("APP_ENV", "production");
+    assert!(
+        FileOutput::day_clock_from_env().is_none(),
+        "APP_ENV=production"
+    );
+
+    std::env::set_var("APP_ENV", "test");
+    let clock = FileOutput::day_clock_from_env().expect("allow-listed APP_ENV");
+    assert_eq!(clock.day_len, Duration::from_secs(60));
+
+    std::env::set_var("FILE_DAY_LENGTH_SEC", "59");
+    assert!(FileOutput::day_clock_from_env().is_none(), "value < 60");
+
+    std::env::remove_var("APP_ENV");
+    std::env::remove_var("FILE_DAY_LENGTH_SEC");
 }
