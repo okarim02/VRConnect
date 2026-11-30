@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// ID SRS: SRS-MOD-FILEOUTPUT-001
 /// Title: FileOutput
@@ -26,7 +26,7 @@ pub struct FileOutput {
     critical_disk_percent: u8,
     current_file: Arc<RwLock<Option<ActiveFile>>>,
     /// Serializes background archives so two never zip the same files.
-    archive_lock: Arc<tokio::sync::Mutex<()>>,
+    archive_lock: Arc<Mutex<()>>,
 }
 
 /// Active file information
@@ -80,7 +80,7 @@ impl FileOutput {
             archive_threshold_bytes: archive_threshold_gb * 1024 * 1024 * 1024,
             critical_disk_percent,
             current_file: Arc::new(RwLock::new(None)),
-            archive_lock: Arc::new(tokio::sync::Mutex::new(())),
+            archive_lock: Arc::new(Mutex::new(())),
         };
 
         // Archive old files on startup
@@ -121,6 +121,7 @@ impl FileOutput {
                     if let Ok(dir_date) = NaiveDate::parse_from_str(dir_name, "%Y%m%d") {
                         if dir_date < today {
                             log::info!("Found old directory: {} - archiving", dir_name);
+                            Self::finalize_orphaned_files(&path)?;
                             self.archive_daily_folder(&path, dir_date).await?;
                         }
                     }
@@ -129,6 +130,45 @@ impl FileOutput {
         }
 
         log::info!("✓ Old files archived at startup");
+        Ok(())
+    }
+
+    /// ID SRS: SRS-FN-FILEOUTPUT-017
+    /// Title: finalize_orphaned_files
+    ///
+    /// Description: VRConnect shall rename `_ongoing.json` files left in a past-day
+    /// folder by a crash or an exe swap to their completed name (end time = file
+    /// modification time), so that archiving includes them. Only called at startup,
+    /// on past days: no file there is open for writing.
+    ///
+    /// Version: V1.0
+    ///
+    /// # Arguments
+    /// * `dir` - Past-day directory
+    ///
+    /// # Returns
+    /// Result indicating success or error
+    fn finalize_orphaned_files(dir: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir).map_err(VitalError::Io)? {
+            let path = entry.map_err(VitalError::Io)?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix("_ongoing.json") else {
+                continue;
+            };
+            let modified = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map_err(VitalError::Io)?;
+            let end = DateTime::<Local>::from(modified).format("%H%M%S");
+            let new_path = path.with_file_name(format!("{}_{}.json", stem, end));
+            fs::rename(&path, &new_path).map_err(VitalError::Io)?;
+            log::warn!(
+                "Orphaned file finalized for archiving: {} → {}",
+                name,
+                new_path.file_name().unwrap().to_string_lossy()
+            );
+        }
         Ok(())
     }
 
@@ -193,12 +233,13 @@ impl FileOutput {
             // Archive in the background. The pipeline (console → BLE → file) runs
             // in one task, so awaiting a zip here stalls BLE for its duration
             // (132 s at midnight on a 4-day soak, 2026-11-30).
-            let me = self.clone();
+            let bg = self.clone();
             tokio::spawn(async move {
-                let _guard = me.archive_lock.lock().await;
+                let _guard = bg.archive_lock.lock().await;
                 let result = match (old_date, archive_check_dir) {
-                    (Some(date), _) => me.archive_previous_day(date).await,
-                    (None, Some(dir)) => me.check_and_archive_if_needed(&dir).await,
+                    // Day changed: archiving the whole folder covers the size check.
+                    (Some(date), _) => bg.archive_previous_day(date).await,
+                    (None, Some(dir)) => bg.check_and_archive_if_needed(&dir).await,
                     (None, None) => Ok(()),
                 };
                 if let Err(e) = result {
@@ -234,8 +275,8 @@ impl FileOutput {
     /// * `file_lock` - Mutable reference to current file lock
     ///
     /// # Returns
-    /// The directory to pass to `check_and_archive_if_needed()` once the lock has
-    /// been dropped, or `None` if there was no prior file to close (nothing to check).
+    /// The directory to archive-check in the background, or `None` if there was no
+    /// prior file to close (nothing to check).
     async fn rotate_file(&self, file_lock: &mut Option<ActiveFile>) -> Result<Option<PathBuf>> {
         let now = Local::now();
         let mut archive_check_dir = None;
